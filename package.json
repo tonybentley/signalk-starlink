@@ -1,27 +1,36 @@
 {
   "name": "signalk-starlink",
-  "version": "1.1.0",
-  "description": "Starlink plugin for Signal K",
+  "version": "2.0.0",
+  "description": "Starlink dish statistics, outage history and notifications for Signal K (no dependencies)",
   "main": "index.js",
   "signalk-plugin-enabled-by-default": true,
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.js"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/itemir/signalk-starlink.git"
+    "url": "git+https://github.com/tonybentley/signalk-starlink.git"
   },
   "keywords": [
-    "signalk-node-server-plugin"
+    "signalk-node-server-plugin",
+    "signalk-category-utility",
+    "starlink"
   ],
   "author": "Ilker Temir",
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/itemir/signalk-starlink/issues"
+    "url": "https://github.com/tonybentley/signalk-starlink/issues"
   },
-  "homepage": "https://github.com/itemir/signalk-starlink#readme",
-  "dependencies": {
-    "@grpc/grpc-js": "^1.6.3",
-    "@grpc/proto-loader": "^0.6.9"
-  }
+  "homepage": "https://github.com/tonybentley/signalk-starlink#readme",
+  "contributors": [
+    "Tony Bentley"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "README.md"
+  ]
 }

@@ -1,6 +1,7 @@
 /*
  * Copyright 2022-2024 Ilker Temir <ilker@ilkertemir.com>
- * 
+ * Copyright 2026 Tony Bentley (dependency-free client, history, reboot/outage/alert notifications)
+ *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -13,440 +14,313 @@
  * limitations under the License.
  */
 
-const POLL_STARLINK_INTERVAL = 15      // Poll every N seconds
-const STARLINK = 'network.providers.starlink'
-
+const fs = require('fs');
 const path = require('path');
-const protoLoader = require('@grpc/proto-loader');
-const grpc = require('@grpc/grpc-js');
-const gRpcOptions = {
-    keepCase: true,
-    longs: String,
-    enums: String,
-    defaults: true,
-    oneofs: true,
-    includeDirs: [path.join(__dirname, '/protos')]
-}
-const packageDefinition = protoLoader.loadSync('spacex/api/device/service.proto', gRpcOptions);
-const Device  = grpc.loadPackageDefinition(packageDefinition).SpaceX.API.Device.Device;
-var client = new Device(
-    "192.168.100.1:9200",
-    grpc.credentials.createInsecure()
-);
+const { Dish, newSamples } = require('./lib/dish');
 
-var dishyStatus;
-var stowRequested;
-var positions = [];
-var gpsSource;
-var errorCount = 0;
-var previousLatitude;
-var previousLongitude;
+const STARLINK = 'network.providers.starlink';
+const NOTIFY = `notifications.${STARLINK}`;
+// Alerts worth a notification. installPending / isHeating / roaming / isPowerSaveIdle are routine.
+const BAD_ALERTS = ['motorsStuck', 'thermalShutdown', 'thermalThrottle', 'mastNotNearVertical',
+  'slowEthernetSpeeds', 'unexpectedLocation', 'powerSupplyThermalThrottle'];
+const REBOOT_NOTICE_MS = 15 * 60 * 1000;
 
-module.exports = function(app) {
-  var plugin = {};
-  var unsubscribes = [];
-  var pollProcess;
+module.exports = function (app) {
+  const plugin = {
+    id: 'signalk-starlink',
+    name: 'Starlink',
+    description: 'Starlink dish statistics, outage history and notifications for Signal K',
+  };
 
-  plugin.id = "signalk-starlink";
-  plugin.name = "Starlink";
-  plugin.description = "Starlink plugin for Signal K";
+  let dish;
+  let timers = [];
+  let unsubscribes = [];
+  let stateFile;
+  let saved = {};                 // persisted: { lastBoot }
+  let lastStatus = null;
+  let lastHistoryCurrent;
+  let lastOutageSeen = 0;         // ms of the newest outage start already published
+  let notifyState = {};           // path -> last state sent
+  let sent = {};                  // slow-changing value key -> last JSON sent
+  let positions = [];
+  let gpsSource;
+  let stowRequested = false;
+  let previousFix;
+  let errorCount = 0;
 
   plugin.schema = {
     type: 'object',
-    required: [],
     properties: {
-      retrieveGps: {
-        type: "boolean",
-        title: "Use Starlink as a GPS source (requires enabling access on local network)",
-	      default: true
+      dishUrl: {
+        type: 'string', title: 'Dish gRPC-web endpoint',
+        default: 'http://192.168.100.1:9201/SpaceX.API.Device.Device/Handle',
       },
-      stowWhileMoving: {
-        type: "boolean",
-        title: "Stow Dishy while moving",
-	      default: false
+      pollInterval: { type: 'integer', title: 'Status poll interval (seconds)', default: 15, minimum: 5 },
+      historyInterval: {
+        type: 'integer', title: 'History poll interval (seconds; the dish keeps ~15 min)',
+        default: 60, minimum: 30, maximum: 600,
+      },
+      enableStatusNotification: { type: 'boolean', title: 'Notify when Starlink is offline', default: true },
+      statusNotificationState: {
+        type: 'string', title: 'Offline notification state', default: 'warn',
+        enum: ['alert', 'warn', 'alarm', 'emergency'],
+      },
+      outageNotifySeconds: {
+        type: 'integer', title: 'Only notify for outages lasting at least (seconds)', default: 30, minimum: 0,
+        description: 'Sub-second dropouts at satellite handoffs are normal; this keeps them quiet.',
+      },
+      rebootNotification: { type: 'boolean', title: 'Notify when the dish reboots (uptime reset)', default: true },
+      alertNotification: {
+        type: 'boolean', title: 'Notify on dish hardware alerts', default: true,
+        description: `Alerts: ${BAD_ALERTS.join(', ')}`,
+      },
+      retrieveGps: {
+        type: 'boolean', default: false,
+        title: 'Use Starlink as a GPS source (requires enabling access on local network in the Starlink app)',
       },
       gpsSource: {
-        type: "string",
-        title: "GPS source (Optional - only if you have multiple GPS sources and you want to use an explicit source)"
-      },
-      enableStatusNotification: {
-        type: "boolean",
-        title: "Send a notification when offline",
-	default: true
-      },
-      statusNotificationState: {
-        title: 'State',
-        description:
-          'When an offline notifcation is sent, this wil be used as the notitication state',
         type: 'string',
-        default: 'warn',
-        enum: ['alert', 'warn', 'alarm', 'emergency']
+        title: 'GPS source for stow detection (optional; only if you have multiple GPS sources)',
       },
-    }
-  }
-
-  plugin.start = function(options) {
-    gpsSource = options.gpsSource;
-    let subscription = {
-      context: 'vessels.self',
-      subscribe: [{
-        path: 'navigation.position',
-        period: 60 * 1000     // Every minute
-      }]
-    };
-
-    app.subscriptionmanager.subscribe(subscription, unsubscribes, function() {
-      app.debug('Subscription error');
-    }, data => processDelta(options, data));
-
-    pollProcess = setInterval( function() {
-      if (options.retrieveGps) {
-          client.Handle({
-            'get_location': {}
-          }, (error, response) => {
-          if (error) {
-            app.debug('Cannot retrieve position from Starlink');
-            return;
-          }
-          let latitude = response.get_location.lla.lat;
-          let longitude = response.get_location.lla.lon;
-          let values;
-          if ((previousLatitude) && (previousLongitude)) {
-            courseAndSpeedOverGround = calculateCourseAndSpeed(
-              previousLatitude,
-              previousLongitude,
-              latitude,
-              longitude
-            );
-            values = [
-              {
-                path: 'navigation.position',
-                value: {
-                  'longitude': longitude,
-                  'latitude': latitude
-                },
-                }, {
-                  path: 'navigation.courseOverGroundTrue',
-                  value: courseAndSpeedOverGround.course
-                }, {
-                  path: 'navigation.speedOverGround',
-                  value: courseAndSpeedOverGround.speed
-                }
-            ]
-          } else {
-            values = [
-              {
-                path: 'navigation.position',
-                value: {
-                  'longitude': longitude,
-                  'latitude': latitude
-                }
-              }
-            ]
-                }
-          app.handleMessage('signalk-starlink', {
-            updates: [{
-                values: values
-              }]
-          });
-          previousLatitude = latitude;
-          previousLongitude = longitude;
-          app.debug(`Position received from Starlink (${latitude}, ${longitude})`);
-        });
-      }
-
-    	client.Handle({
-    	  'get_status': {}
-  	  }, (error, response) => {
-	      if (error) {
-	        app.debug(`Error reading from Dishy.`);
-	        if (errorCount++ >= 5) {
-            client.close();
-            client = new Device(
-    		      "192.168.100.1:9200",
-    		      grpc.credentials.createInsecure()
-	          );
-            errorCount = 0;
-            app.debug(`Retrying connection`);
-	        }
-	        return;
-        }
-        let values;
-        if (response.dish_get_status.outage) {
-          let duration = response.dish_get_status.outage.duration_ns / 1000 / 1000 /1000;
-          duration = timeSince(duration);
-          app.setPluginStatus(`Starlink has been offline (${response.dish_get_status.outage.cause}) for ${duration}`);
-          dishyStatus = response.dish_get_status.outage.cause;
-    
-          values = [
-            {
-              path: `${STARLINK}.status`,
-              value: 'offline'
-            },
-            {
-              path: `${STARLINK}.outage.cause`,
-              value: response.dish_get_status.outage.cause
-            },
-            {
-              path: `${STARLINK}.outage.start`,
-              value: new Date(response.dish_get_status.outage.start_timestamp_ns/1000/1000)
-            },
-            {
-              path: `${STARLINK}.outage.duration`,
-              value: response.dish_get_status.outage.duration_ns/1000/1000/1000
-            },
-            {
-              path: `${STARLINK}.uptime`,
-              value: response.dish_get_status.device_state.uptime_s
-            },
-            {
-              path: `${STARLINK}.hardware`,
-              value: response.dish_get_status.device_info.hardware_version
-            },
-            {
-              path: `${STARLINK}.software`,
-              value: response.dish_get_status.device_info.software_version
-            },
-            {
-              path: `${STARLINK}.alerts`,
-              value: response.dish_get_status.alerts
-            }
-          ];
-	} else {
-          if (dishyStatus != "online") {
-            app.setPluginStatus('Starlink is online');
-            dishyStatus = "online";
-          }
-          values = [
-            {
-              path: `${STARLINK}.status`,
-              value: 'online'
-            },
-            {
-              path: `${STARLINK}.uptime`,
-              value: response.dish_get_status.device_state.uptime_s
-            },
-            {
-              path: `${STARLINK}.hardware`,
-              value: response.dish_get_status.device_info.hardware_version
-            },
-            {
-              path: `${STARLINK}.software`,
-              value: response.dish_get_status.device_info.software_version
-            },
-            {
-              path: `${STARLINK}.downlink_throughput`,
-              value: response.dish_get_status.downlink_throughput_bps || 0
-            },
-            {
-              path: `${STARLINK}.uplink_throughput`,
-              value: response.dish_get_status.uplink_throughput_bps || 0
-            },
-            {
-              path: `${STARLINK}.latency`,
-              value: response.dish_get_status.pop_ping_latency_ms
-            },
-            {
-              path: `${STARLINK}.alerts`,
-              value: response.dish_get_status.alerts
-            }
-          ];
-        }
-        app.handleMessage('signalk-starlink', {
-          updates: [{
-              values: values
-          }]
-        });
-
-        if ( options.enableStatusNotification === undefined || options.enableStatusNotification === true ) {
-          const path = `notifications.${STARLINK}.state`
-          let state = dishyStatus !== 'online'
-              ? options.statusNotificationState || 'warn'
-              : 'normal'
-          
-          let method = ['visual', 'sound']
-          const existing = app.getSelfPath(path)
-          if (existing && existing.state !== 'normal' && existing.method ) {
-            method = existing.method
-          }
-          const status = dishyStatus === 'online' ? 'online' : 'offline'
-          app.handleMessage('signalk-starlink', {
-            updates: [{
-              values: [{
-                path, 
-                value: {
-                  state,
-                  method,
-                  message: `starlink is ${status}`
-                }   
-              }]
-            }]
-          })
-        }
-      });
-    }, POLL_STARLINK_INTERVAL * 1000);
-  }
-
-  plugin.stop =  function() {
-    clearInterval(pollProcess);
-    app.setPluginStatus('Pluggin stopped');
+      stowWhileMoving: { type: 'boolean', title: 'Stow Dishy while moving', default: false },
+    },
   };
 
-  function stowDishy() {
-    client.Handle({
-      'dish_stow': {}
-    }, (error, response) => {
-      if (!error) {
-        stowRequested = true;
+  plugin.start = function (options) {
+    notifyState = {}; sent = {}; lastHistoryCurrent = undefined; lastStatus = null; errorCount = 0;
+    options = Object.assign({
+      pollInterval: 15, historyInterval: 60, statusNotificationState: 'warn', outageNotifySeconds: 30,
+    }, options);
+    dish = new Dish({ url: options.dishUrl || undefined });
+    gpsSource = options.gpsSource;
+    stateFile = path.join(app.getDataDirPath(), 'state.json');
+    try { saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (e) { saved = {}; }
+
+    if (options.stowWhileMoving) {
+      app.subscriptionmanager.subscribe({
+        context: 'vessels.self',
+        subscribe: [{ path: 'navigation.position', period: 60 * 1000 }],
+      }, unsubscribes, (err) => app.debug(`Subscription error: ${err}`), (d) => processDelta(options, d));
+    }
+
+    const every = (fn, seconds) => { fn(); timers.push(setInterval(fn, seconds * 1000)); };
+    every(() => pollStatus(options).catch((e) => onError(e)), options.pollInterval);
+    every(() => pollHistory(options).catch((e) => app.debug(`history: ${e.message}`)), options.historyInterval);
+    if (options.retrieveGps) every(() => pollLocation(options), options.pollInterval);
+    app.setPluginStatus('Starting');
+  };
+
+  plugin.stop = function () {
+    timers.forEach(clearInterval);
+    timers = [];
+    unsubscribes.forEach((f) => f());
+    unsubscribes = [];
+    app.setPluginStatus('Stopped');
+  };
+
+  // ---- status ----------------------------------------------------------------------------
+
+  async function pollStatus(options) {
+    const s = await dish.status();
+    errorCount = 0;
+    const values = [
+      { path: `${STARLINK}.uptime`, value: s.uptime },
+      ...changed({ hardware: s.hardware, software: s.software, alerts: s.alerts }),
+      { path: `${STARLINK}.obstruction.currentlyObstructed`, value: s.obstruction.currentlyObstructed },
+      { path: `${STARLINK}.obstruction.fraction`, value: s.obstruction.fraction },
+    ];
+    if (s.obstruction.last24hSeconds !== undefined) {
+      values.push({ path: `${STARLINK}.obstruction.last24hSeconds`, value: s.obstruction.last24hSeconds });
+    }
+    if (s.outage) {
+      values.push(
+        { path: `${STARLINK}.status`, value: 'offline' },
+        { path: `${STARLINK}.outage.cause`, value: s.outage.cause },
+        { path: `${STARLINK}.outage.start`, value: s.outage.start && s.outage.start.toISOString() },
+        { path: `${STARLINK}.outage.duration`, value: s.outage.duration },
+      );
+      app.setPluginStatus(`Offline (${s.outage.cause}) for ${Math.round(s.outage.duration)} s`);
+    } else {
+      values.push(
+        { path: `${STARLINK}.status`, value: 'online' },
+        { path: `${STARLINK}.downlink_throughput`, value: s.downlinkThroughput },
+        { path: `${STARLINK}.uplink_throughput`, value: s.uplinkThroughput },
+        { path: `${STARLINK}.latency`, value: s.latency },
+      );
+      app.setPluginStatus(`Online, ${Math.round(s.latency)} ms, up ${formatDuration(s.uptime)}`);
+    }
+
+    // Reboot detection: boot time moved forward (also across our own restarts, via state.json).
+    const boot = Date.now() - s.uptime * 1000;
+    const prevBoot = saved.lastBoot ? Date.parse(saved.lastBoot) : undefined;
+    if (prevBoot === undefined || boot - prevBoot > 60 * 1000) {
+      saved.lastBoot = new Date(boot).toISOString();
+      persist();
+      if (prevBoot !== undefined && options.rebootNotification !== false) {
+        notify('reboot', 'alert', `Starlink dish rebooted at ${localTime(boot)} (uptime reset)`);
+        timers.push(setTimeout(() => notify('reboot', 'normal', 'Starlink dish reboot acknowledged'), REBOOT_NOTICE_MS));
       }
-    });
+    }
+    values.push(...changed({ lastBoot: saved.lastBoot }));
+
+    app.handleMessage(plugin.id, { updates: [{ values }] });
+
+    if (options.enableStatusNotification !== false) {
+      const long = s.outage && s.outage.duration >= options.outageNotifySeconds;
+      if (long) {
+        notify('state', options.statusNotificationState,
+          `Starlink offline (${s.outage.cause}) for ${Math.round(s.outage.duration)} s`);
+      } else if (!s.outage) {
+        notify('state', 'normal', 'Starlink is online');
+      }
+    }
+    if (options.alertNotification !== false) {
+      const bad = s.alerts.filter((a) => BAD_ALERTS.includes(a));
+      notify('alerts', bad.length ? 'warn' : 'normal',
+        bad.length ? `Starlink dish alert: ${bad.join(', ')}` : 'No Starlink dish alerts');
+    }
+    lastStatus = s;
   }
 
-  function unstowDishy() {
-    client.Handle({
-      'dish_stow': {
-        unstow: true
-      }
-    }, (error, response) => {
-      if (!error) {
-        stowRequested = false;
-      }
-    });
+  function onError(e) {
+    app.debug(`status: ${e.message}`);
+    if (++errorCount === 3) {
+      app.setPluginStatus(`Cannot reach the dish: ${e.message}`);
+      app.handleMessage(plugin.id, { updates: [{ values: [{ path: `${STARLINK}.status`, value: 'unreachable' }] }] });
+    }
   }
 
-  function calculateDistance(lat1, lon1, lat2, lon2) {
-    if ((lat1 == lat2) && (lon1 == lon2)) {
-      return 0;
+  // ---- history ---------------------------------------------------------------------------
+
+  async function pollHistory(options) {
+    const h = await dish.history();
+    const since = lastHistoryCurrent === undefined ? h.current - options.historyInterval : lastHistoryCurrent;
+    lastHistoryCurrent = h.current;
+    const drop = newSamples(h.pingDropRate, h.current, since);
+    if (!drop.length) return;
+    const lat = newSamples(h.latency, h.current, since).filter((x) => Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+    const power = newSamples(h.powerIn, h.current, since).filter(Number.isFinite);
+    const windowStart = Date.now() - drop.length * 1000;
+    const recent = h.outages.filter((o) => o.start && o.start.getTime() >= windowStart);
+
+    const values = [
+      { path: `${STARLINK}.pingDropRate`, value: mean(drop) },
+      { path: `${STARLINK}.outages.count`, value: recent.length },
+      { path: `${STARLINK}.outages.seconds`, value: recent.reduce((a, o) => a + o.duration, 0) },
+    ];
+    if (lat.length) {
+      values.push(
+        { path: `${STARLINK}.latencyMedian`, value: quantile(lat, 0.5) },
+        { path: `${STARLINK}.latencyP95`, value: quantile(lat, 0.95) },
+      );
     }
-    else {
-      var radlat1 = Math.PI * lat1/180;
-      var radlat2 = Math.PI * lat2/180;
-      var theta = lon1-lon2;
-      var radtheta = Math.PI * theta/180;
-      var dist = Math.sin(radlat1) * Math.sin(radlat2) + Math.cos(radlat1) * Math.cos(radlat2) * Math.cos(radtheta);
-      if (dist > 1) {
-          dist = 1;
-      }
-      dist = Math.acos(dist);
-      dist = dist * 180/Math.PI;
-      dist = dist * 60 * 1.1515;
-      dist = dist * 0.8684; // Convert to Nautical miles
-      return dist;
+    if (power.length) values.push({ path: `${STARLINK}.power`, value: mean(power) });
+
+    const newest = h.outages.filter((o) => o.start && o.start.getTime() > lastOutageSeen);
+    if (newest.length) {
+      const o = newest[newest.length - 1];
+      lastOutageSeen = o.start.getTime();
+      values.push(
+        { path: `${STARLINK}.lastOutage.cause`, value: o.cause },
+        { path: `${STARLINK}.lastOutage.start`, value: o.start.toISOString() },
+        { path: `${STARLINK}.lastOutage.duration`, value: o.duration },
+      );
     }
+    app.handleMessage(plugin.id, { updates: [{ values }] });
+  }
+
+  // Slow-changing values: send on change only (and once at start), not every poll.
+  function changed(obj) {
+    const out = [];
+    for (const [k, v] of Object.entries(obj)) {
+      const key = JSON.stringify(v);
+      if (sent[k] === key) continue;
+      sent[k] = key;
+      out.push({ path: `${STARLINK}.${k}`, value: v });
+    }
+    return out;
+  }
+
+  // ---- notifications ---------------------------------------------------------------------
+
+  function notify(key, state, message) {
+    const p = `${NOTIFY}.${key}`;
+    if (notifyState[p] === state) return;
+    if (notifyState[p] === undefined && state === 'normal') { notifyState[p] = state; return; }
+    notifyState[p] = state;
+    const method = state === 'normal' ? [] : ['visual', 'sound'];
+    app.handleMessage(plugin.id, { updates: [{ values: [{ path: p, value: { state, method, message } }] }] });
+  }
+
+  function persist() {
+    try { fs.writeFileSync(stateFile, JSON.stringify(saved)); } catch (e) { app.debug(`state: ${e.message}`); }
+  }
+
+  // ---- GPS + stow (original features, off by default) ------------------------------------
+
+  async function pollLocation(options) {
+    let fix;
+    try { fix = await dish.location(); } catch (e) { app.debug(`location: ${e.message}`); return; }
+    const values = [{ path: 'navigation.position', value: { latitude: fix.latitude, longitude: fix.longitude } }];
+    if (previousFix) {
+      const cs = courseAndSpeed(previousFix, fix, options.pollInterval);
+      values.push(
+        { path: 'navigation.courseOverGroundTrue', value: cs.course },
+        { path: 'navigation.speedOverGround', value: cs.speed },
+      );
+    }
+    previousFix = fix;
+    app.handleMessage(plugin.id, { updates: [{ values }] });
   }
 
   function processDelta(options, data) {
-    let source = data.updates[0]['$source'];
-    let dict = data.updates[0].values[0];
-    let path = dict.path;
-    let value = dict.value;
-
-    switch (path) {
-      case 'navigation.position':
-        if (!gpsSource) {
-          gpsSource = source;
-          app.debug(`Setting GPS source to ${source}.`);
-        } else if (gpsSource != source) {
-          app.debug(`Ignoring position from ${source}.`);
-          break;
-        }
-        positions.unshift({
-          latitude: value.latitude,
-          longitude: value.longitude
-	      });
-        positions = positions.slice(0, 10);         // Keep 10 minutes of positions
-        if (positions.length < 10) {
-          app.debug(`Not enough position reports yet (${positions.length}) to calculate distance.`);
-          break;
-        }
-        let distance = 0;
-        for (let i=1;i < positions.length;i++) {
-          let previousPosition = positions[i-1];
-          let position = positions[i];
-          distance = distance + calculateDistance(position.latitude,
-                      position.longitude,
-                      previousPosition.latitude,
-                      previousPosition.longitude);
-        }
-        app.debug (`Distance covered in the last 10 minutes is ${distance} miles.`);
-        if (options.stowWhileMoving && (distance >= 0.15)) {
-          if (dishyStatus == "online") {
-            app.debug (`Vessel is moving, stowing Dishy.`);
-            stowDishy();
-          } else {
-            app.debug(`Vessel is moving but Dishy is not online.`);
-          }
-        } else {
-          if (dishyStatus == "online") {
-            app.debug (`Vessel is stationary, and dishy is not stowed.`);
-          } else if (dishyStatus == "STOWED") {
-            if (stowRequested) {
-              app.debug (`Vessel is stationary, and we previously stowed Dishy. Unstowing.`);
-              unstowDishy();
-            } else {
-              app.debug (`Vessel is stationary, and Dishy is stowed, but not by us. Ignoring.`);
-            }
-          }
-        }	  
-        break;
-      case 'environment.wind.speedApparent':
-        break;
-      default:
-        app.error('Unknown path: ' + path);
+    const u = data.updates && data.updates[0];
+    const v = u && u.values && u.values[0];
+    if (!v || v.path !== 'navigation.position' || !v.value) return;
+    const source = u.$source;
+    if (!gpsSource) gpsSource = source;
+    else if (gpsSource !== source) return;
+    positions.unshift({ latitude: v.value.latitude, longitude: v.value.longitude });
+    positions = positions.slice(0, 10);                  // ~10 minutes at one per minute
+    if (positions.length < 10) return;
+    let nm = 0;
+    for (let i = 1; i < positions.length; i++) nm += haversine(positions[i], positions[i - 1]) / 1852;
+    const online = lastStatus && !lastStatus.outage;
+    const stowed = lastStatus && lastStatus.outage && lastStatus.outage.cause === 'STOWED';
+    if (options.stowWhileMoving && nm >= 0.15 && online) {
+      dish.stow(false).then(() => { stowRequested = true; }).catch((e) => app.debug(`stow: ${e.message}`));
+    } else if (nm < 0.15 && stowed && stowRequested) {
+      dish.stow(true).then(() => { stowRequested = false; }).catch((e) => app.debug(`unstow: ${e.message}`));
     }
-  }
-
-  function timeSince(seconds) {
-    var interval = seconds / 31536000;
-    if (interval > 1) {
-      return Math.floor(interval) + " years";
-    }
-    interval = seconds / 2592000;
-    if (interval > 1) {
-      return Math.floor(interval) + " months";
-    }
-    interval = seconds / 86400;
-    if (interval > 1) {
-      return Math.floor(interval) + " days";
-    }
-    interval = seconds / 3600;
-    if (interval > 1) {
-      return Math.floor(interval) + " hours";
-    }
-    interval = seconds / 60;
-    if (interval > 1) {
-      return Math.floor(interval) + " minutes";
-    }
-    return Math.floor(seconds) + " seconds";
-  }
-
-
-  function haversine(lat1, lon1, lat2, lon2) {
-    const earthRadius = 6371e3; // Radius of the Earth in meters
-    // Convert latitude and longitude from degrees to radians
-    const lat1Rad = lat1 * Math.PI / 180;
-    const lon1Rad = lon1 * Math.PI / 180;
-    const lat2Rad = lat2 * Math.PI / 180;
-    const lon2Rad = lon2 * Math.PI / 180;
-    // Haversine formula
-    const dLat = lat2Rad - lat1Rad;
-    const dLon = lon2Rad - lon1Rad;
-    const a = Math.sin(dLat/2) * Math.sin(dLat/2) + Math.cos(lat1Rad) * Math.cos(lat2Rad) * Math.sin(dLon/2) * Math.sin(dLon/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-    const distance = earthRadius * c; // Distance in meters
-    return distance;
-  }
-
-  function calculateCourseAndSpeed(lat1, lon1, lat2, lon2) {
-    // Calculate distance between the two points
-    const distance = haversine(lat1, lon1, lat2, lon2);
-    // Calculate speed over ground (SOG) in meters per second
-    const speed = distance / POLL_STARLINK_INTERVAL;
-    // Calculate course over ground (COG) in radians
-    const angle = Math.atan2(lon2 - lon1, lat2 - lat1);
-    const course = angle < 0 ? angle + 2 * Math.PI : angle;
-    return { course, speed };
   }
 
   return plugin;
+};
+
+// ---- helpers -----------------------------------------------------------------------------
+
+function mean(a) { return a.reduce((s, x) => s + x, 0) / a.length; }
+function quantile(sorted, q) { return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]; }
+function localTime(ms) { return new Date(ms).toLocaleString(); }
+
+function formatDuration(seconds) {
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+
+function haversine(a, b) {
+  const R = 6371e3;
+  const rad = Math.PI / 180;
+  const dLat = (b.latitude - a.latitude) * rad;
+  const dLon = (b.longitude - a.longitude) * rad;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.latitude * rad) * Math.cos(b.latitude * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
+
+function courseAndSpeed(a, b, seconds) {
+  const speed = haversine(a, b) / seconds;
+  const angle = Math.atan2(b.longitude - a.longitude, b.latitude - a.latitude);
+  return { course: angle < 0 ? angle + 2 * Math.PI : angle, speed };
 }
