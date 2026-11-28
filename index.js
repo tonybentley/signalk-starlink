@@ -24,6 +24,7 @@ const NOTIFY = `notifications.${STARLINK}`;
 const BAD_ALERTS = ['motorsStuck', 'thermalShutdown', 'thermalThrottle', 'mastNotNearVertical',
   'slowEthernetSpeeds', 'unexpectedLocation', 'powerSupplyThermalThrottle'];
 const REBOOT_NOTICE_MS = 15 * 60 * 1000;
+const RESEND_MS = 15 * 60 * 1000;     // re-send slow-changing values so recorders that started late get them
 
 module.exports = function (app) {
   const plugin = {
@@ -42,6 +43,7 @@ module.exports = function (app) {
   let lastOutageSeen = 0;         // ms of the newest outage start already published
   let notifyState = {};           // path -> last state sent
   let sent = {};                  // slow-changing value key -> last JSON sent
+  let lastResend = 0;
   let positions = [];
   let gpsSource;
   let stowRequested = false;
@@ -87,7 +89,7 @@ module.exports = function (app) {
   };
 
   plugin.start = function (options) {
-    notifyState = {}; sent = {}; lastHistoryCurrent = undefined; lastStatus = null; errorCount = 0;
+    notifyState = {}; sent = {}; lastResend = Date.now(); lastHistoryCurrent = undefined; lastStatus = null; errorCount = 0;
     options = Object.assign({
       pollInterval: 15, historyInterval: 60, statusNotificationState: 'warn', outageNotifySeconds: 30,
     }, options);
@@ -123,9 +125,11 @@ module.exports = function (app) {
   async function pollStatus(options) {
     const s = await dish.status();
     errorCount = 0;
+    const resend = Date.now() - lastResend > RESEND_MS;
+    if (resend) lastResend = Date.now();
     const values = [
       { path: `${STARLINK}.uptime`, value: s.uptime },
-      ...changed({ hardware: s.hardware, software: s.software, alerts: s.alerts }),
+      ...changed({ hardware: s.hardware, software: s.software, alerts: s.alerts }, resend),
       { path: `${STARLINK}.obstruction.currentlyObstructed`, value: s.obstruction.currentlyObstructed },
       { path: `${STARLINK}.obstruction.fraction`, value: s.obstruction.fraction },
     ];
@@ -161,7 +165,7 @@ module.exports = function (app) {
         timers.push(setTimeout(() => notify('reboot', 'normal', 'Starlink dish reboot acknowledged'), REBOOT_NOTICE_MS));
       }
     }
-    values.push(...changed({ lastBoot: saved.lastBoot }));
+    values.push(...changed({ lastBoot: saved.lastBoot }, resend));
 
     app.handleMessage(plugin.id, { updates: [{ values }] });
 
@@ -229,12 +233,13 @@ module.exports = function (app) {
     app.handleMessage(plugin.id, { updates: [{ values }] });
   }
 
-  // Slow-changing values: send on change only (and once at start), not every poll.
-  function changed(obj) {
+  // Slow-changing values: send on change, and again every RESEND_MS, not every poll. The resend
+  // matters: a value sent once at startup is lost if a history recorder isn't connected yet.
+  function changed(obj, resend) {
     const out = [];
     for (const [k, v] of Object.entries(obj)) {
       const key = JSON.stringify(v);
-      if (sent[k] === key) continue;
+      if (sent[k] === key && !resend) continue;
       sent[k] = key;
       out.push({ path: `${STARLINK}.${k}`, value: v });
     }

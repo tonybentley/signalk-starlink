@@ -1,6 +1,6 @@
 {
   "name": "signalk-starlink",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Starlink dish statistics, outage history and notifications for Signal K (no dependencies)",
   "main": "index.js",
   "signalk-plugin-enabled-by-default": true,
